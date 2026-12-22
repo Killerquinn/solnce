@@ -198,6 +198,6 @@ React 19, TypeScript, Vite, three.js, React Three Fiber, drei, @react-three/post
 
 ## Links
 
-[github](https://github.com/killerquinn) · [otta.fans](https://otta.fans/adm) · [telegram](https://t.me/whileimhere)
+[github](https://github.com/killerquinn) · [otta.fans](https://otta.fans/adm) · [telegram](https://t.me/whileimhere) [this-site](https://solnce-8re.pages.dev)
 
 [leva]: https://github.com/pmndrs/leva
