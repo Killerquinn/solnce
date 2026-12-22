@@ -1,0 +1,29 @@
+:root {
+	--ink: #e9ecf2;
+	--dim: rgba(233, 236, 242, 0.45);
+	--bg: #05070d;
+	--warm: #ffb36b;
+	--display: "Oswald", "Arial Narrow", sans-serif;
+	--serif: "Cormorant Garamond", Georgia, serif;
+	--mono: "IBM Plex Mono", ui-monospace, monospace;
+	color-scheme: dark;
+	background: var(--bg);
+	color: var(--ink);
+	font: 15px / 1.4 var(--mono);
+	-webkit-font-smoothing: antialiased;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+html,
+body {
+	margin: 0;
+	background: var(--bg);
+	overscroll-behavior: none;
+	scrollbar-width: none;
+}
+body::-webkit-scrollbar {
+	display: none;
+}

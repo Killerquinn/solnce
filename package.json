@@ -1,0 +1,7 @@
+{
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "leva": "^0.10.1",
+    "r3f-perf": "^7.2.3"
+  }
+}
