@@ -60,7 +60,9 @@ body:has(.gate) {
 }
 .caption h1,
 .gate h1 {
-	margin: 0.1em 0;
+	/* Сверху — место под точки «Ё», снизу — под ножки «Д»: шрифт их не учитывает,
+	   и соседние строки наезжали на буквы */
+	margin: 0.24em 0 0.3em;
 	font: 500 clamp(64px, 13vw, 210px) / 0.9 var(--display);
 	letter-spacing: 0.22em;
 	margin-right: -0.22em;
