@@ -118,7 +118,9 @@ body:has(.gate) {
 	align-items: center;
 	gap: 10px;
 	font-size: 11px;
-	letter-spacing: 0.4em;
+	letter-spacing: 0.25em;
+	text-align: center;
+	max-width: 90vw;
 	text-transform: uppercase;
 	color: var(--dim);
 }
@@ -434,4 +436,34 @@ code {
 }
 .caption.moon .kicker {
 	font-size: 10px;
+}
+
+/* Ссылки в финальной карточке: кликабельны только они (карточка не мешает крутить луну) */
+/* Внизу кадра, над подсказкой про луну — на тёмном небе, не на солнце */
+.caption.links {
+	bottom: calc(7vh + 58px);
+}
+.end-links {
+	display: flex;
+	gap: 2rem;
+	justify-content: center;
+	font-size: 11px;
+	letter-spacing: 0.25em;
+	text-transform: uppercase;
+}
+.end-links a {
+	pointer-events: auto;
+	text-shadow:
+		0 0 12px #000,
+		0 0 4px #000;
+	color: var(--dim);
+	text-decoration: none;
+	border-bottom: 1px solid transparent;
+	transition:
+		color 0.3s,
+		border-color 0.3s;
+}
+.end-links a:hover {
+	color: var(--ink);
+	border-bottom-color: var(--dim);
 }

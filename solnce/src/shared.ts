@@ -38,6 +38,12 @@ export const shared = {
 		banStart: 106.0,
 		/** «…запрет» — красный на полной яркости */
 		banPeak: 109.5,
+		/** «Ты больше чем Солнце…» — взгляд вверх: начало строки → луна */
+		glanceStart: 54.13,
+		/** …«Солнце» → взгляд переходит на солнце */
+		glanceSun: 56.83,
+		/** конец строки → взгляд возвращается на улицу */
+		glanceEnd: 62.42,
 	},
 };
 
@@ -67,6 +73,11 @@ export const smoothstep = (a: number, b: number, x: number) => {
 	const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
 	return t * t * (3 - 2 * t);
 };
+
+/** Направление на луну над кварталом (она «на бесконечности», следует за камерой) */
+export const MOON_SKY_DIR = new THREE.Vector3(-0.32, 0.52, -0.8).normalize();
+/** Где висит солнце */
+export const SUN_POS = alongDir(1150);
 
 export const FOG_COLOR = new THREE.Color("#05070d");
 export const FOG_DENSITY = 0.009;

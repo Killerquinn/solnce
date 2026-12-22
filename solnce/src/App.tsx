@@ -38,7 +38,7 @@ export default function App() {
 			>
 				<color attach="background" args={[FOG_COLOR]} />
 				<fogExp2 attach="fog" args={[FOG_COLOR, FOG_DENSITY]} />
-				{perf && (
+				{import.meta.env.DEV && perf && (
 					// Под верхней полосой кадра — иначе её закрывает letterbox
 					<Perf
 						position="top-left"

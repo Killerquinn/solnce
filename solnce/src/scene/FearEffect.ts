@@ -77,9 +77,10 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
 	// Почти монохром + холодный зелёно-серый в тенях
 	float l = dot(col, vec3(0.299, 0.587, 0.114));
 	// Избирательный цвет: насыщенный красный («рана», стоп-огни) обходит десатурацию
-	// Чистота красного: тёплое окно (≈0.45) не проходит, «рана» и стоп-огни (≈0.9) — да
+	// Чистота тёплого цвета: окна (≤0.45) уходят в монохром, натрий фонарей (≈0.55)
+	// сохраняет часть оранжевого, «рана» и стоп-огни (≈0.9) — красный целиком
 	float chroma = (col.r - max(col.g, col.b)) / max(col.r, 1e-3);
-	float redness = smoothstep(0.62, 0.8, chroma) * smoothstep(0.03, 0.12, col.r);
+	float redness = smoothstep(0.48, 0.78, chroma) * smoothstep(0.03, 0.12, col.r);
 	col = mix(col, vec3(l), uDesat * (1.0 - uKeepRed * redness));
 	float shadows = 1.0 - smoothstep(0.0, 0.45, l);
 	col = mix(col, col * uShadowTint * 1.6, shadows * uTintAmount);

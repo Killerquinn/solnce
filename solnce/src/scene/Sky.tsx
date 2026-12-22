@@ -9,6 +9,7 @@ import {
 	AXIS_V,
 	alongDir,
 	DIR,
+	MOON_SKY_DIR,
 	P0,
 	rng,
 	shared,
@@ -775,10 +776,7 @@ function Moon() {
 	const orbitExtra = useRef(0);
 	const camera = useThree((s) => s.camera);
 
-	const startDir = useMemo(
-		() => new THREE.Vector3(-0.32, 0.52, -0.8).normalize(),
-		[],
-	);
+	const startDir = useMemo(() => MOON_SKY_DIR.clone(), []);
 	const endDir = useMemo(
 		() =>
 			DIR.clone()

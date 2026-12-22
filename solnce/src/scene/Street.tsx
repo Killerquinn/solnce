@@ -1,13 +1,14 @@
 import { Billboard } from "@react-three/drei";
 import { useFrame } from "@react-three/fiber";
 import { useControls } from "leva";
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useMemo } from "react";
 import * as THREE from "three";
 import { FOG_COLOR, FOG_DENSITY, shared as sceneState } from "../shared";
 import { cueTime, filmTime } from "../timeline";
 import { noise2D } from "./glsl";
-import { LAMPS } from "./lamps";
+import { LAMP_COLORS, LAMPS, LAMPS_LIVE } from "./lamps";
 import { CROSS_Z, ROAD_HALF } from "./layout";
+import { StreetLamps } from "./StreetLamps";
 
 /* ───────────────────────── Фонари ───────────────────────── */
 
@@ -16,6 +17,7 @@ const LAMP_COUNT = LAMPS.length;
 /** Общий кусок шейдера: тёплый свет фонарей, лунный свет и туман. */
 const lighting = /* glsl */ `
 uniform vec4 uLamps[${LAMP_COUNT}];
+uniform vec3 uLampCols[${LAMP_COUNT}]; // шары — тёплый белый, натрий — оранжевый
 uniform float uLampGain;
 // Мигающий жёлтый светофоров перекрёстка: позиции и текущая яркость
 uniform vec3 uSignals[4];
@@ -24,7 +26,6 @@ uniform vec3 uSignalCol; // мигающий жёлтый или красный 
 uniform vec3 uFog;
 uniform float uFogDensity;
 const vec3 MOON_DIR = vec3(-0.5, 0.55, -0.6);
-const vec3 LAMP_COL = vec3(1.0, 0.58, 0.26);
 
 vec3 lampLight(vec3 world, vec3 n, out vec3 spec, float shininess) {
 	vec3 sum = vec3(0.0);
@@ -37,9 +38,9 @@ vec3 lampLight(vec3 world, vec3 n, out vec3 spec, float shininess) {
 		float d2 = dot(L, L);
 		float att = l.w * uLampGain / (1.0 + d2 * 0.05);
 		vec3 ld = normalize(L);
-		sum += LAMP_COL * max(dot(n, ld), 0.0) * att;
+		sum += uLampCols[i] * max(dot(n, ld), 0.0) * att;
 		vec3 h = normalize(ld + v);
-		spec += LAMP_COL * pow(max(dot(n, h), 0.0), shininess) * att;
+		spec += uLampCols[i] * pow(max(dot(n, h), 0.0), shininess) * att;
 	}
 	if (uSignal > 0.001) {
 		for (int i = 0; i < 4; i++) {
@@ -49,6 +50,39 @@ vec3 lampLight(vec3 world, vec3 n, out vec3 spec, float shininess) {
 			sum += uSignalCol * max(dot(n, ld), 0.0) * att;
 			spec += uSignalCol * pow(max(dot(n, normalize(ld + v)), 0.0), shininess) * att;
 		}
+	}
+	return sum;
+}
+
+// Отражение одного источника в мокром асфальте: вытянутая к камере дорожка.
+// Луч взгляда отражается от земли вверх; чем ближе источник к этому лучу —
+// тем ярче. Поперёк — узко, по вертикали — широко (так тянутся блики на мокрой дороге).
+float wetStreak(vec3 world, vec3 R, vec3 side, vec3 L) {
+	vec3 d = L - world;
+	float t = dot(d, R);
+	if (t <= 0.0) return 0.0;
+	vec3 e = d - R * t;
+	float h = dot(e, side);
+	float v = length(e - side * h);
+	// Короткие дорожки: вытяжка по вертикали почти не растёт с расстоянием,
+	// дальние фонари гаснут быстрее — иначе блики тянутся через полкадра
+	float w = 0.22 + t * 0.01;
+	float W = 0.7 + t * 0.06;
+	return exp(-h * h / (w * w)) * exp(-v * v / (W * W)) / (1.0 + t * 0.08);
+}
+
+vec3 wetReflections(vec3 world) {
+	vec3 V = normalize(cameraPosition - world);
+	vec3 R = reflect(-V, vec3(0.0, 1.0, 0.0));
+	vec3 side = normalize(cross(R, vec3(0.0, 1.0, 0.0)) + vec3(1e-5));
+	vec3 sum = vec3(0.0);
+	for (int i = 0; i < ${LAMP_COUNT}; i++) {
+		vec4 l = uLamps[i];
+		if (l.w <= 0.0) continue;
+		sum += uLampCols[i] * l.w * uLampGain * wetStreak(world, R, side, l.xyz);
+	}
+	if (uSignal > 0.001) {
+		for (int i = 0; i < 4; i++) sum += uSignalCol * uSignal * 0.8 * wetStreak(world, R, side, uSignals[i]);
 	}
 	return sum;
 }
@@ -129,6 +163,7 @@ const roadFrag = /* glsl */ `
 ${noise2D}
 ${lighting}
 uniform float uCross; // 0 — главная улица (вдоль z), 1 — поперечная (вдоль x)
+uniform float uWetGain;
 varying vec3 vWorld;
 varying float vDist;
 void main() {
@@ -140,15 +175,31 @@ void main() {
 	float ax = abs(p.x);
 	float inX = 1.0 - step(${ROAD_HALF.toFixed(1)}, abs(p.y - c)); // внутри перекрёстка
 	vec3 asphalt = vec3(0.012, 0.013, 0.016) * (0.8 + 0.4 * vnoise(p * 3.0));
-	// Колеи: две полосы на каждую сторону — там мокро и чисто
-	float lane = abs(ax - 3.2);
-	float track = 1.0 - smoothstep(0.18, 0.35, abs(lane - 0.75));
-	// Слякоть: у бордюров и между колеями, рваная
-	float slush = smoothstep(4.8, 7.3, ax) + (1.0 - track) * smoothstep(0.55, 0.0, abs(lane - 0.0)) * 0.6;
-	slush *= smoothstep(0.35, 0.65, fbm2(p * 0.5) + 0.25 * smoothstep(5.5, 7.4, ax));
-	slush = clamp(slush, 0.0, 1.0);
-	vec3 slushCol = vec3(0.32, 0.34, 0.38);
-	vec3 albedo = mix(asphalt, slushCol, slush);
+	// Колеи от машин: в каждой полосе две, слегка виляют вдоль улицы
+	float side = p.x > 0.0 ? 1.0 : -1.0;
+	float wob = (vnoise(vec2(p.y * 0.035, side * 7.0)) - 0.5) * 0.7;
+	float lx = ax - 3.2 - wob; // от центра полосы
+	float rutD = min(abs(lx - 0.8), abs(lx + 0.8));
+	float rut = 1.0 - smoothstep(0.15, 0.32, rutD);
+	// У перекрёстка колеи растворяются: там колёса месят снег со всех сторон
+	float nearX = 1.0 - smoothstep(${(ROAD_HALF - 1).toFixed(1)}, ${(ROAD_HALF + 5).toFixed(1)}, abs(p.y - c));
+	rut *= 1.0 - nearX;
+	// Валики слякоти по краям колеи
+	float berm = smoothstep(0.2, 0.36, rutD) * (1.0 - smoothstep(0.36, 0.6, rutD)) * (1.0 - nearX);
+	// Укатанный снег поверх асфальта: у бордюров плотнее, местами проплешины
+	float cover = 0.6 + 0.4 * smoothstep(4.6, 7.2, ax);
+	cover *= smoothstep(0.22, 0.55, fbm2(p * 0.32) + 0.3 + 0.25 * smoothstep(5.0, 7.4, ax));
+	cover = clamp(cover * (1.0 - rut * 0.97) + berm * 0.35, 0.0, 1.0);
+	// Перемешанная колёсами слякоть: пятна мокрого асфальта без чётких линий
+	float churn = smoothstep(0.42, 0.62, fbm2(vWorld.xz * 0.55 + 3.7));
+	cover = mix(cover, 0.75 * (1.0 - churn) + 0.15, nearX);
+	float slush = cover;
+	// Грязный укатанный снег — темнее чистого, чтобы дорога не спорила с кадром
+	vec3 snowRoad = vec3(0.2, 0.21, 0.23) * (0.85 + 0.3 * vnoise(p * 1.7));
+	vec3 albedo = mix(asphalt, snowRoad, cover);
+	// Мокро: в колеях и на проплешинах асфальта
+	float wet = clamp(rut + (1.0 - cover) * 0.7, 0.0, 1.0);
+	wet = mix(wet, churn * 0.8, nearX);
 	// Разметка еле видна сквозь грязь; в самом перекрёстке осевой нет
 	float dash = step(ax, 0.1) * step(0.5, fract(p.y / 6.0)) * (1.0 - slush) * (1.0 - inX);
 	albedo += vec3(0.04) * dash;
@@ -161,8 +212,9 @@ void main() {
 	vec3 col = albedo * (vec3(0.02, 0.024, 0.035) + vec3(0.04, 0.05, 0.075) * 0.6);
 	vec3 spec;
 	vec3 diff = lampLight(vWorld, n, spec, 60.0);
-	float wet = (1.0 - slush) * (0.5 + 0.5 * track);
-	col += albedo * diff + spec * wet * 0.5;
+	col += albedo * diff + spec * wet * 0.35;
+	// Отражения фонарей и светофоров в мокром асфальте — вытянутые дорожки
+	col += wetReflections(vWorld) * wet * uWetGain;
 	gl_FragColor = vec4(applyFog(col, vDist), 1.0);
 }`;
 
@@ -337,47 +389,25 @@ function TrafficLights() {
 }
 
 export function Street() {
-	const poles = useRef<THREE.InstancedMesh>(null);
-	const heads = useRef<THREE.InstancedMesh>(null);
 	const s = useControls("улица", {
 		lampGain: { value: 1, min: 0, max: 3, step: 0.01, label: "фонари" },
-		lampFlicker: {
-			value: 0,
-			min: 0,
-			max: 1,
-			step: 0.01,
-			label: "мерцание фонарей",
-		},
 		bump: { value: 0.6, min: 0, max: 2, step: 0.01, label: "рельеф снега" },
+		wet: {
+			value: 0.5,
+			min: 0,
+			max: 3,
+			step: 0.05,
+			label: "отражения на мокром",
+		},
 	});
-
-	useLayoutEffect(() => {
-		const m = new THREE.Matrix4();
-		const c = new THREE.Color();
-		LAMPS.forEach((l, i) => {
-			m.makeTranslation(Math.sign(l.x) * 7.4, 3.6, l.z);
-			poles.current?.setMatrixAt(i, m);
-			m.makeTranslation(l.x, l.y, l.z);
-			heads.current?.setMatrixAt(i, m);
-			// Тусклый тёплый плафон; выключенные — тёмное стекло
-			if (l.w > 0) c.setRGB(2.4 * l.w, 1.15 * l.w, 0.4 * l.w);
-			else c.setRGB(0.03, 0.03, 0.035);
-			heads.current?.setColorAt(i, c);
-		});
-		for (const ref of [poles, heads]) {
-			if (ref.current) {
-				ref.current.instanceMatrix.needsUpdate = true;
-				if (ref.current.instanceColor)
-					ref.current.instanceColor.needsUpdate = true;
-				ref.current.computeBoundingSphere();
-			}
-		}
-	}, []);
 
 	const shared = useMemo(
 		() => ({
-			uLamps: { value: LAMPS },
+			// Живые яркости (мерцание считает StreetLamps)
+			uLamps: { value: LAMPS_LIVE },
+			uLampCols: { value: LAMP_COLORS },
 			uLampGain: { value: 1 },
+			uWetGain: { value: 0.5 },
 			uSignals: {
 				value: CORNERS.map(([x, z]) => new THREE.Vector3(x, 4.55, z)),
 			},
@@ -398,25 +428,16 @@ export function Street() {
 		[shared],
 	);
 
-	const headMat = useMemo(
-		() => new THREE.MeshBasicMaterial({ toneMapped: false }),
-		[],
-	);
-
 	useFrame(({ clock }) => {
 		const t = clock.elapsedTime;
-		const flick =
-			1 -
-			0.1 * s.lampFlicker +
-			0.1 * s.lampFlicker * Math.sin(t * 31) * Math.sin(t * 7);
-		shared.uLampGain.value = s.lampGain * flick;
+		shared.uLampGain.value = s.lampGain;
+		shared.uWetGain.value = s.wet;
 		// Пятна света на земле: мигающий жёлтый или яркий красный «запрет»
 		const sig = signalState(t);
 		// Пятна на земле — либо жёлтые, либо чисто красные, без смешивания
 		shared.uSignal.value = sig.red > 0.01 ? sig.red * 1.6 : sig.amber;
 		shared.uSignalCol.value.copy(sig.red > 0.01 ? RED : AMBER);
 		snowU.uBump.value = s.bump;
-		headMat.color.setScalar(Math.min(1.5, s.lampGain) * flick);
 	});
 
 	const snowGeo = useMemo(() => {
@@ -471,13 +492,7 @@ export function Street() {
 					/>
 				</mesh>
 			))}
-			<instancedMesh ref={poles} args={[undefined, undefined, LAMP_COUNT]}>
-				<boxGeometry args={[0.18, 7.2, 0.18]} />
-				<meshBasicMaterial color="#0b0c10" />
-			</instancedMesh>
-			<instancedMesh ref={heads} args={[undefined, headMat, LAMP_COUNT]}>
-				<boxGeometry args={[2.4, 0.18, 0.5]} />
-			</instancedMesh>
+			<StreetLamps />
 		</group>
 	);
 }

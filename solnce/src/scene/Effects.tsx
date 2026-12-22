@@ -233,6 +233,7 @@ export function Effects() {
 			audio.kick * 0.05 +
 			shared.boost * 0.08;
 		fear.pull = shared.pull;
+
 		fear.flash = shared.flash;
 		fear.clean = shared.clean;
 		// Объёмные лучи включаются плавно, когда камера подлетает к солнцу

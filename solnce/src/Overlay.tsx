@@ -25,7 +25,7 @@ type Caption = {
 	to: number;
 	num?: string;
 	text?: string;
-	kind?: "title" | "end" | "moon";
+	kind?: "title" | "end" | "moon" | "links";
 };
 
 // Подписи к сценам — по мотивам песни (солнце, звёзды, луна, погасший свет),
@@ -48,6 +48,7 @@ const CAPTIONS: Caption[] = [
 	},
 	{ from: 0.9, to: 2, kind: "end" },
 	{ from: 0.93, to: 2, kind: "moon" },
+	{ from: 0.92, to: 2, kind: "links" },
 ];
 
 function VolumeControl({ compact = false }: { compact?: boolean }) {
@@ -100,6 +101,13 @@ function applyCues(lines: LyricLine[]) {
 	const lightsOut = wordTime(lines, "потушит");
 	if (wound !== null) shared.cues.wound = wound;
 	if (lightsOut !== null) shared.cues.lightsOut = lightsOut;
+	// «Ты больше чем Солнце и больше далёкой звезды» — первая строка с «солнц»
+	const gi = lines.findIndex((l) => l.text.toLowerCase().includes("солнц"));
+	if (gi >= 0) {
+		shared.cues.glanceStart = lines[gi].t;
+		shared.cues.glanceSun = wordTime(lines, "солнц") ?? lines[gi].t + 2.7;
+		shared.cues.glanceEnd = lines[gi + 1]?.t ?? lines[gi].t + 8.3;
+	}
 	const banStart = wordTime(lines, "перекрест");
 	const banPeak = wordTime(lines, "запрет");
 	if (banStart !== null && banPeak !== null && banPeak > banStart) {
@@ -254,6 +262,7 @@ export function Overlay() {
 		let last = performance.now();
 		// Плавный переход «подписи сцен» ↔ «текст песни»
 		let mix = 0;
+		let calm = 0; // громкость, сглаженная до ~0.7 с
 		let shownIdx = -2;
 		let active = 0;
 		const slotO = [0, 0];
@@ -263,6 +272,7 @@ export function Overlay() {
 			last = now;
 			const p = shared.progress;
 
+			calm += (audio.level - calm) * (1 - Math.exp(-dt * 1.5));
 			const lines = lyricsRef.current;
 			const lyricsOn = !!lines && showLyricsRef.current && audio.playing;
 			mix += ((lyricsOn ? 1 : 0) - mix) * (1 - Math.exp(-dt * 4));
@@ -295,8 +305,9 @@ export function Overlay() {
 					el.style.opacity = String(o);
 					el.style.transform = `translate(-50%, ${(1 - slotO[i]) * (target ? 16 : -12)}px)`;
 					el.style.filter = `blur(${(1 - slotO[i]) * 8}px)`;
-					const glow = 18 + audio.level * 50;
-					el.style.textShadow = `0 2px 30px #000, 0 0 ${glow}px rgba(180, 205, 255, ${0.15 + audio.level * 0.55})`;
+					// Свечение текста — от медленно сглаженной громкости, без дрожи
+					const glow = 18 + calm * 40;
+					el.style.textShadow = `0 2px 30px #000, 0 0 ${glow.toFixed(0)}px rgba(180, 205, 255, ${(0.15 + calm * 0.45).toFixed(2)})`;
 				});
 				if (nextRef.current) {
 					const nt = Number(nextRef.current.dataset.t);
@@ -400,6 +411,31 @@ export function Overlay() {
 								</div>
 							</>
 						)}
+						{c.kind === "links" && (
+							<nav className="end-links">
+								<a
+									href="https://github.com/killerquinn"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									github
+								</a>
+								<a
+									href="https://otta.fans/adm"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									otta.fans
+								</a>
+								<a
+									href="https://t.me/whileimhere"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									telegram
+								</a>
+							</nav>
+						)}
 						{c.kind === "moon" && (
 							<div className="kicker dim">
 								покрутите луну — на обороте кое-что есть
@@ -431,7 +467,7 @@ export function Overlay() {
 			<div className="toast" ref={toastRef} />
 
 			<div className="hint" ref={hintRef} hidden={!started}>
-				<span>листайте вниз</span>
+				<span>не листайте вниз, чтобы продолжить в формате «кино»</span>
 				<i />
 			</div>
 

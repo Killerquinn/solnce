@@ -3,8 +3,15 @@ import { useControls } from "leva";
 import { useMemo } from "react";
 import * as THREE from "three";
 import { audio } from "../audio";
-import { alongDir, P0, shared, smoothstep } from "../shared";
-import { filmTime } from "../timeline";
+import {
+	alongDir,
+	MOON_SKY_DIR,
+	P0,
+	SUN_POS,
+	shared,
+	smoothstep,
+} from "../shared";
+import { cueTime, filmTime } from "../timeline";
 
 /** Ключевые кадры: [время 0..1, позиция камеры, точка взгляда] */
 // Тайминги — в долях трека (230 с): улица («тоннель») длится до стыка строк
@@ -73,6 +80,9 @@ export function Rig() {
 	const tmpPos = useMemo(() => new THREE.Vector3(), []);
 	const tmpLook = useMemo(() => new THREE.Vector3(), []);
 	const look = useMemo(() => new THREE.Vector3(0, 6, 0), []);
+	const dirLook = useMemo(() => new THREE.Vector3(), []);
+	const dirSun = useMemo(() => new THREE.Vector3(), []);
+	const dirGlance = useMemo(() => new THREE.Vector3(), []);
 	const feel = useControls("камера", {
 		handheld: { value: 0.4, min: 0, max: 2, step: 0.05, label: "качка" },
 		parallax: {
@@ -108,16 +118,34 @@ export function Rig() {
 		shared.boost = ft >= E ? Math.exp(-(ft - E) * 1.8) : 0;
 		shared.warp = smoothstep(E, E + 0.5, ft) * (1 - smoothstep(0.87, 0.95, t));
 
-		// Выход: белая вспышка на последнем аккорде, затем резкая тишина и чистый кадр
+		// Выход: белая вспышка на последнем аккорде и чистый кадр; трек дозвучивает сам
 		const L = shared.music.lastChord;
 		shared.flash =
 			ft >= L ? Math.exp(-(ft - L) * 1.6) : smoothstep(L - 0.08, L, ft);
 		shared.clean = ft >= L + 0.12 ? 1 : 0;
-		audio.setSilenced(ft >= L + 0.1);
 
 		const u = toCurveParam(t);
 		posCurve.getPoint(u, tmpPos);
 		lookCurve.getPoint(u, tmpLook);
+
+		// «Ты больше чем Солнце и больше далёкой звезды»: взгляд вверх на луну,
+		// на «Солнце» — на солнце, с концом строки — обратно на улицу
+		const gs = cueTime(shared.cues.glanceStart);
+		const gSun = cueTime(shared.cues.glanceSun);
+		const gEnd = cueTime(shared.cues.glanceEnd);
+		const toMoon = smoothstep(gs, gs + 1.4, ft);
+		const toSun = smoothstep(gSun, gSun + 1.6, ft);
+		const back = smoothstep(gEnd - 0.2, gEnd + 1.8, ft);
+		const glance = toMoon * (1 - back);
+		if (glance > 0) {
+			const cam = state.camera.position;
+			dirLook.copy(tmpLook).sub(cam).normalize();
+			dirSun.copy(SUN_POS).sub(cam).normalize();
+			// Луна → солнце, затем обратно к направлению сплайна
+			dirGlance.copy(MOON_SKY_DIR).lerp(dirSun, toSun).normalize();
+			dirLook.lerp(dirGlance, glance).normalize();
+			tmpLook.copy(cam).addScaledVector(dirLook, 100);
+		}
 
 		// «Ручная камера» в городе и лёгкий параллакс от мыши
 		const time = state.clock.elapsedTime;
@@ -146,10 +174,13 @@ export function Rig() {
 		// FOV: база + «стягивание в точку» перед входом + взрыв на первой ноте
 		// + резкий пинок на сильных долях (сильнее в гиперпрыжке)
 		const fov =
+			// во время взгляда вверх — чуть «телевиком», чтобы луна и солнце читались
 			(50 + shared.warp * 32 + smoothstep(0.92, 1, t) * -8) *
-				(1 - 0.6 * shared.pull) +
+				(1 - 0.6 * shared.pull) *
+				(1 - 0.32 * glance) +
 			shared.boost * 30 +
-			audio.kick * (1.5 + 4 * shared.warp) * (1 - shared.clean);
+			// пинок только в гиперпрыжке — в городе кадр не должен «дрожать» от бочки
+			audio.kick * 5 * shared.warp * (1 - shared.clean);
 		if (Math.abs(cam.fov - fov) > 0.01) {
 			cam.fov = fov;
 			cam.updateProjectionMatrix();

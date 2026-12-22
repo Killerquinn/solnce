@@ -16,6 +16,9 @@ class AudioEngine {
 	el: HTMLAudioElement;
 	private ctx: AudioContext | null = null;
 	private analyser: AnalyserNode | null = null;
+	/** Отдельный «быстрый» анализатор только для ударов: основной сглажен, чтобы визуал не дёргался */
+	private kickAnalyser: AnalyserNode | null = null;
+	private kickData: Uint8Array<ArrayBuffer> | null = null;
 	private master: GainNode | null = null;
 	private testUntil = 0;
 	private data: Uint8Array<ArrayBuffer> | null = null;
@@ -29,8 +32,6 @@ class AudioEngine {
 	kick = 0;
 	private kickSlow = 0;
 	private kickSince = 1;
-	/** Финальная тишина после последнего аккорда (громкость в ноль, звук идёт дальше) */
-	private silenced = false;
 
 	/** Громкость 0..1 (положение ползунка) */
 	volume = loadVolume();
@@ -61,13 +62,17 @@ class AudioEngine {
 		const src = this.ctx.createMediaElementSource(this.el);
 		this.analyser = this.ctx.createAnalyser();
 		this.analyser.fftSize = 512;
-		// Меньше сглаживания — удары бочки не размазываются
-		this.analyser.smoothingTimeConstant = 0.55;
+		this.analyser.smoothingTimeConstant = 0.8;
 		this.data = new Uint8Array(this.analyser.frequencyBinCount);
 		// Анализатор стоит до регулятора: визуал не зависит от громкости
 		this.master = this.ctx.createGain();
-		this.master.gain.value = this.silenced ? 0 : this.gainFor(this.volume);
+		this.master.gain.value = this.gainFor(this.volume);
 		src.connect(this.analyser);
+		this.kickAnalyser = this.ctx.createAnalyser();
+		this.kickAnalyser.fftSize = 256;
+		this.kickAnalyser.smoothingTimeConstant = 0.2;
+		this.kickData = new Uint8Array(this.kickAnalyser.frequencyBinCount);
+		src.connect(this.kickAnalyser);
 		this.analyser.connect(this.master);
 		this.master.connect(this.ctx.destination);
 	}
@@ -82,25 +87,12 @@ class AudioEngine {
 		localStorage.setItem(VOLUME_KEY, String(this.volume));
 		if (this.ctx && this.master) {
 			this.master.gain.setTargetAtTime(
-				this.silenced ? 0 : this.gainFor(this.volume),
+				this.gainFor(this.volume),
 				this.ctx.currentTime,
 				0.03,
 			);
 		}
 		this.emit();
-	}
-
-	/** Резкая тишина: громкость в ноль за ~0.1 с (или обратно, если отмотали назад) */
-	setSilenced(on: boolean) {
-		if (on === this.silenced) return;
-		this.silenced = on;
-		if (this.ctx && this.master) {
-			this.master.gain.setTargetAtTime(
-				on ? 0 : this.gainFor(this.volume),
-				this.ctx.currentTime,
-				on ? 0.03 : 0.08,
-			);
-		}
 	}
 
 	get testing() {
@@ -243,7 +235,12 @@ class AudioEngine {
 		this.high += ((hi / (n - hiStart)) * 2.2 - this.high) * k;
 
 		// Удар бочки: всплеск самых низких полос (≈40–170 Гц) над их медленным средним
-		const kickRaw = (this.data[1] + this.data[2]) / 510;
+		let kickRaw = 0;
+		if (this.kickAnalyser && this.kickData) {
+			this.kickAnalyser.getByteFrequencyData(this.kickData);
+			// fftSize 256 → полоса ~172 Гц: бины 0–1 ≈ бочка
+			kickRaw = (this.kickData[0] + this.kickData[1]) / 510;
+		}
 		const flux = kickRaw - this.kickSlow;
 		this.kickSlow += (kickRaw - this.kickSlow) * Math.min(1, dt * 4);
 		this.kickSince += dt;
