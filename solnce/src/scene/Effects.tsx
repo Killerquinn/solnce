@@ -17,6 +17,11 @@ import { audio } from "../audio";
 import { shared, sunFx, sunStore } from "../shared";
 import { FearEffect } from "./FearEffect";
 
+/** Телефоны и планшеты: держим разрешение пониже — у мобильных GPU меньше запаса */
+const IS_TOUCH =
+	typeof window !== "undefined" &&
+	window.matchMedia("(pointer: coarse)").matches;
+
 /** Значения по умолчанию — «старая камера», крутятся в панели leva. */
 function useFearControls() {
 	return useControls("пост-обработка", {
@@ -212,9 +217,13 @@ export function Effects() {
 		// Чистый кадр после последнего аккорда — полное разрешение экрана, без пикселей
 		const dpr =
 			shared.clean > 0.5
-				? Math.min(window.devicePixelRatio, 2)
-				: Math.round((k.startScale + (k.endScale - k.startScale) * e) * 20) /
-					20;
+				? Math.min(window.devicePixelRatio, IS_TOUCH ? 1.5 : 2)
+				: Math.round(
+						Math.min(
+							k.startScale + (k.endScale - k.startScale) * e,
+							IS_TOUCH ? 0.8 : 1,
+						) * 20,
+					) / 20;
 		if (dpr !== dprRef.current) {
 			dprRef.current = dpr;
 			setDpr(dpr);

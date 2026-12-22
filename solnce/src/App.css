@@ -1,6 +1,16 @@
 .stage {
 	position: fixed !important;
-	inset: 0;
+	top: 0;
+	left: 0;
+	width: 100%;
+	/* Высота по наибольшему вьюпорту: когда на телефоне прячется адресная строка,
+	   канвас не пересчитывает размер (иначе — пересоздание буферов и рывки) */
+	height: 100vh;
+}
+@supports (height: 100lvh) {
+	.stage {
+		height: 100lvh;
+	}
 }
 /* Апскейл низкого разрешения без сглаживания: видимые пиксели */
 .stage canvas {
@@ -209,6 +219,7 @@ body:has(.gate) {
 
 button,
 .file {
+	touch-action: manipulation; /* без зума по двойному тапу */
 	font: inherit;
 	letter-spacing: inherit;
 	text-transform: inherit;
@@ -251,6 +262,8 @@ button.active {
 	}
 }
 .gate-inner {
+	max-width: 100%;
+	padding: 0 5vw;
 	text-align: center;
 }
 .gate-sub {
@@ -281,13 +294,53 @@ code {
 	color: var(--warm);
 }
 
-@media (max-width: 700px) {
+/* Телефон: узкий экран в портрете или низкий — в альбомной ориентации */
+@media (max-width: 700px), (max-height: 500px) {
 	.hud-left span:nth-child(2) {
 		display: none;
 	}
 	.credits {
 		flex-direction: column;
 		gap: 0.6rem;
+	}
+	/* Нижняя панель: только самое нужное, компактно, без переносов */
+	.hud {
+		padding: 0 3vw;
+		font-size: 10px;
+		letter-spacing: 0.08em;
+	}
+	.hud-left,
+	.hud-right {
+		gap: 0.5rem;
+	}
+	.hud .time {
+		white-space: nowrap;
+	}
+	.hud .volume.compact,
+	.hud .file {
+		display: none;
+	}
+	.hud button {
+		padding: 0.5em 0.7em;
+	}
+	/* Заставка: громкость переносится, ползунок тянется по ширине */
+	.gate .volume {
+		flex-wrap: wrap;
+		gap: 0.7rem 1rem;
+	}
+	.gate .volume input[type="range"] {
+		width: min(220px, 60vw);
+	}
+	.gate .volume button {
+		flex-basis: 100%;
+		max-width: 260px;
+	}
+	.gate-sub {
+		letter-spacing: 0.18em;
+	}
+	.end-links {
+		flex-wrap: wrap;
+		gap: 0.8rem 1.4rem;
 	}
 }
 
@@ -468,4 +521,37 @@ code {
 .end-links a:hover {
 	color: var(--ink);
 	border-bottom-color: var(--dim);
+}
+
+/* Низкий экран (телефон в альбомной ориентации): заголовок меньше,
+   подсказка ниже — иначе они наезжают друг на друга */
+@media (max-height: 500px) {
+	.caption h1,
+	.gate h1 {
+		font-size: min(13vw, 20vh);
+	}
+	.caption.title {
+		margin-top: calc(-1 * min(9vw, 31vh));
+	}
+	.hint {
+		bottom: calc(7vh + 30px);
+		gap: 4px;
+		font-size: 10px;
+		letter-spacing: 0.14em;
+		white-space: nowrap;
+	}
+	.hint i {
+		height: 14px;
+	}
+	.gate-sub {
+		margin: 0.6rem 0 1rem;
+	}
+	.volume-note {
+		margin: 0.5rem auto 1rem;
+	}
+	.gate {
+		overflow-y: auto;
+		align-items: start;
+		padding: 4vh 0;
+	}
 }
