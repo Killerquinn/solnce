@@ -25,7 +25,7 @@ type Caption = {
 	to: number;
 	num?: string;
 	text?: string;
-	kind?: "title" | "end";
+	kind?: "title" | "end" | "moon";
 };
 
 // Подписи к сценам — по мотивам песни (солнце, звёзды, луна, погасший свет),
@@ -33,10 +33,10 @@ type Caption = {
 const CAPTIONS: Caption[] = [
 	{ from: 0, to: 0.11, kind: "title" },
 	{ from: 0.14, to: 0.27, num: "I", text: "Бледный свет над спящими домами" },
-	{ from: 0.3, to: 0.43, num: "II", text: "Город гасит окна одно за другим" },
+	{ from: 0.47, to: 0.535, num: "II", text: "Город гасит окна одно за другим" },
 	{
-		from: 0.47,
-		to: 0.6,
+		from: 0.565,
+		to: 0.645,
 		num: "III",
 		text: "Ни ответа, ни голоса — только небо",
 	},
@@ -47,6 +47,7 @@ const CAPTIONS: Caption[] = [
 		text: "Ослепнуть от света, к которому летишь",
 	},
 	{ from: 0.9, to: 2, kind: "end" },
+	{ from: 0.93, to: 2, kind: "moon" },
 ];
 
 function VolumeControl({ compact = false }: { compact?: boolean }) {
@@ -78,6 +79,33 @@ function VolumeControl({ compact = false }: { compact?: boolean }) {
 			)}
 		</div>
 	);
+}
+
+/**
+ * Привязка событий сцены к словам: ищем строку со словом и оцениваем момент
+ * самого слова по его позиции в строке (LRC размечен по строкам, не по словам).
+ */
+function wordTime(lines: LyricLine[], word: string) {
+	const i = lines.findIndex((l) => l.text.toLowerCase().includes(word));
+	if (i < 0) return null;
+	const line = lines[i];
+	const next = lines[i + 1]?.t ?? line.t + 4;
+	const pos =
+		line.text.toLowerCase().indexOf(word) / Math.max(1, line.text.length);
+	return line.t + pos * (next - line.t);
+}
+
+function applyCues(lines: LyricLine[]) {
+	const wound = wordTime(lines, "рана");
+	const lightsOut = wordTime(lines, "потушит");
+	if (wound !== null) shared.cues.wound = wound;
+	if (lightsOut !== null) shared.cues.lightsOut = lightsOut;
+	const banStart = wordTime(lines, "перекрест");
+	const banPeak = wordTime(lines, "запрет");
+	if (banStart !== null && banPeak !== null && banPeak > banStart) {
+		shared.cues.banStart = banStart;
+		shared.cues.banPeak = banPeak;
+	}
 }
 
 type TrackState = "checking" | "found" | "missing";
@@ -120,6 +148,9 @@ export function Overlay() {
 	const lyricsRef = useRef<LyricLine[] | null>(null);
 	const showLyricsRef = useRef(true);
 	const offsetRef = useRef(loadOffset());
+	useEffect(() => {
+		shared.lyricsOffset = offsetRef.current;
+	}, []);
 	const slotRefs = useRef<(HTMLParagraphElement | null)[]>([]);
 	const nextRef = useRef<HTMLParagraphElement>(null);
 	const toastRef = useRef<HTMLDivElement>(null);
@@ -161,6 +192,7 @@ export function Overlay() {
 			const res = await loadLyrics(await waitDuration());
 			if (cancelled || lyricsRef.current) return;
 			lyricsRef.current = res?.lines ?? null;
+			if (res) applyCues(res.lines);
 			setLyricsState(res?.source ?? "none");
 		})();
 		return () => {
@@ -173,6 +205,7 @@ export function Overlay() {
 		const lines = parseLrc(await file.text());
 		if (!lines.length) return;
 		lyricsRef.current = lines;
+		applyCues(lines);
 		setLyricsState("file");
 	};
 
@@ -182,6 +215,7 @@ export function Overlay() {
 			if (e.code !== "BracketLeft" && e.code !== "BracketRight") return;
 			const d = e.code === "BracketRight" ? 0.1 : -0.1;
 			offsetRef.current = Math.round((offsetRef.current + d) * 10) / 10;
+			shared.lyricsOffset = offsetRef.current;
 			saveOffset(offsetRef.current);
 			const v = offsetRef.current;
 			if (toastRef.current) {
@@ -338,7 +372,6 @@ export function Overlay() {
 		<>
 			<div className="letterbox top" />
 			<div className="letterbox bottom" />
-			<div className="grain" />
 
 			{started &&
 				CAPTIONS.map((c, i) => (
@@ -366,6 +399,11 @@ export function Overlay() {
 									<span>луна</span>
 								</div>
 							</>
+						)}
+						{c.kind === "moon" && (
+							<div className="kicker dim">
+								покрутите луну — на обороте кое-что есть
+							</div>
 						)}
 						{c.text && (
 							<>

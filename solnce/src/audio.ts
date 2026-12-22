@@ -25,6 +25,12 @@ class AudioEngine {
 	level = 0;
 	bass = 0;
 	high = 0;
+	/** «Пинок» на сильных долях: 1 в момент удара бочки, быстро спадает к 0 */
+	kick = 0;
+	private kickSlow = 0;
+	private kickSince = 1;
+	/** Финальная тишина после последнего аккорда (громкость в ноль, звук идёт дальше) */
+	private silenced = false;
 
 	/** Громкость 0..1 (положение ползунка) */
 	volume = loadVolume();
@@ -55,11 +61,12 @@ class AudioEngine {
 		const src = this.ctx.createMediaElementSource(this.el);
 		this.analyser = this.ctx.createAnalyser();
 		this.analyser.fftSize = 512;
-		this.analyser.smoothingTimeConstant = 0.8;
+		// Меньше сглаживания — удары бочки не размазываются
+		this.analyser.smoothingTimeConstant = 0.55;
 		this.data = new Uint8Array(this.analyser.frequencyBinCount);
 		// Анализатор стоит до регулятора: визуал не зависит от громкости
 		this.master = this.ctx.createGain();
-		this.master.gain.value = this.gainFor(this.volume);
+		this.master.gain.value = this.silenced ? 0 : this.gainFor(this.volume);
 		src.connect(this.analyser);
 		this.analyser.connect(this.master);
 		this.master.connect(this.ctx.destination);
@@ -75,12 +82,25 @@ class AudioEngine {
 		localStorage.setItem(VOLUME_KEY, String(this.volume));
 		if (this.ctx && this.master) {
 			this.master.gain.setTargetAtTime(
-				this.gainFor(this.volume),
+				this.silenced ? 0 : this.gainFor(this.volume),
 				this.ctx.currentTime,
 				0.03,
 			);
 		}
 		this.emit();
+	}
+
+	/** Резкая тишина: громкость в ноль за ~0.1 с (или обратно, если отмотали назад) */
+	setSilenced(on: boolean) {
+		if (on === this.silenced) return;
+		this.silenced = on;
+		if (this.ctx && this.master) {
+			this.master.gain.setTargetAtTime(
+				on ? 0 : this.gainFor(this.volume),
+				this.ctx.currentTime,
+				on ? 0.03 : 0.08,
+			);
+		}
 	}
 
 	get testing() {
@@ -201,6 +221,7 @@ class AudioEngine {
 			this.level += (0 - this.level) * k;
 			this.bass += (0 - this.bass) * k;
 			this.high += (0 - this.high) * k;
+			this.kick *= Math.exp(-dt * 8);
 			return;
 		}
 		this.analyser.getByteFrequencyData(this.data);
@@ -220,6 +241,17 @@ class AudioEngine {
 		this.level += (all / n - this.level) * k;
 		this.bass += (lo / loEnd - this.bass) * k;
 		this.high += ((hi / (n - hiStart)) * 2.2 - this.high) * k;
+
+		// Удар бочки: всплеск самых низких полос (≈40–170 Гц) над их медленным средним
+		const kickRaw = (this.data[1] + this.data[2]) / 510;
+		const flux = kickRaw - this.kickSlow;
+		this.kickSlow += (kickRaw - this.kickSlow) * Math.min(1, dt * 4);
+		this.kickSince += dt;
+		this.kick *= Math.exp(-dt * 8);
+		if (flux > 0.06 && this.kickSince > 0.18) {
+			this.kick = Math.max(this.kick, Math.min(1, 0.4 + flux * 4));
+			this.kickSince = 0;
+		}
 	}
 }
 

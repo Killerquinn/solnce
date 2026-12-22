@@ -1,8 +1,12 @@
 import { useFrame } from "@react-three/fiber";
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useControls } from "leva";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { audio } from "../audio";
 import { FOG_COLOR, FOG_DENSITY, rng, shared, smoothstep } from "../shared";
+import { cueTime, filmTime } from "../timeline";
+import { CROSS_CLEAR, CROSS_Z } from "./layout";
+import { Street } from "./Street";
 
 /* ───────────────────────── Генерация района ───────────────────────── */
 
@@ -12,11 +16,20 @@ type Building = {
 	w: number;
 	d: number;
 	h: number;
+	/** Целые: идут в шейдер как int, а не восстанавливаются из float */
+	floors: number;
 	seed: number;
 };
 
 const FLOOR = 2.8;
 const PLINTH = 0.8;
+
+function overlaps(a: Building, b: Building, gap = 0.5) {
+	return (
+		Math.abs(a.x - b.x) < (a.w + b.w) / 2 + gap &&
+		Math.abs(a.z - b.z) < (a.d + b.d) / 2 + gap
+	);
+}
 
 function generateCity(): Building[] {
 	const r = rng(1977);
@@ -48,13 +61,20 @@ function generateCity(): Building[] {
 				const floors = row.floors[Math.floor(r() * row.floors.length)];
 				const h = floors * FLOOR + PLINTH;
 				const x = side * (row.off + row.depth / 2 + r() * 4);
+				// Перекрёсток: дом, задевающий поперечную улицу, не ставим —
+				// ряд продолжается сразу за ней
+				if (z > CROSS_Z - CROSS_CLEAR && z - len < CROSS_Z + CROSS_CLEAR) {
+					z = CROSS_Z - CROSS_CLEAR - 2;
+					continue;
+				}
 				out.push({
 					x,
 					z: z - len / 2,
 					w: row.depth,
 					d: len,
 					h,
-					seed: r() * 100,
+					floors,
+					seed: Math.floor(r() * 100000),
 				});
 				z -= len + row.gap[0] + r() * (row.gap[1] - row.gap[0]);
 			}
@@ -63,32 +83,67 @@ function generateCity(): Building[] {
 	// Дальние поперечные дома, замыкающие перспективу улицы
 	for (let i = 0; i < 6; i++) {
 		const floors = [9, 16, 22][Math.floor(r() * 3)];
-		out.push({
+		const b = {
 			x: -60 + i * 26 + r() * 6,
 			z: -360 - r() * 40,
 			w: 22,
 			d: 14,
 			h: floors * FLOOR + PLINTH,
-			seed: r() * 100,
-		});
+			floors,
+			seed: Math.floor(r() * 100000),
+		};
+		// Дома не должны пересекаться: иначе фасады спорят за пиксель (z-fighting)
+		if (!out.some((o) => overlaps(o, b))) out.push(b);
 	}
 	return out;
 }
 
 /* ───────────────────────── Панельки ───────────────────────── */
 
+// Раскладка текстуры состояний окон: на дом — блок 4 стороны × 32 колонки × 24 этажа
+const WIN_MAX_COLS = 32;
+const WIN_MAX_FLOORS = 24;
+const WIN_BLOCK_W = WIN_MAX_COLS * 4;
+const WIN_PER_ROW = 2;
+
+/** Случайные значения для каждого окна — один раз, с фиксированным seed. */
+function makeWindowTexture(count: number) {
+	const r = rng(7331);
+	const w = WIN_BLOCK_W * WIN_PER_ROW;
+	const h = Math.ceil(count / WIN_PER_ROW) * WIN_MAX_FLOORS;
+	const data = new Uint8Array(w * h * 4);
+	for (let i = 0; i < data.length; i++) data[i] = Math.floor(r() * 256);
+	// R — горит ли (сравнивается с «долей горящих»), G — оттенок/ТВ,
+	// B — очередь угасания при подъёме, A — «живое» ли окно и его фаза
+	const tex = new THREE.DataTexture(
+		data,
+		w,
+		h,
+		THREE.RGBAFormat,
+		THREE.UnsignedByteType,
+	);
+	tex.magFilter = THREE.NearestFilter;
+	tex.minFilter = THREE.NearestFilter;
+	tex.generateMipmaps = false;
+	tex.needsUpdate = true;
+	return tex;
+}
+
 const buildingVert = /* glsl */ `
 attribute vec3 aSize;
-attribute float aSeed;
+// Целочисленные данные дома: этажи, окон вдоль z, окон вдоль x, seed
+attribute ivec4 aGrid;
 varying vec3 vLocal;
 varying vec3 vN;
-varying float vSeed;
-varying vec3 vSize;
+flat varying ivec4 vGrid;
+flat varying int vInst;
+flat varying vec3 vSize;
 varying float vDist;
 void main() {
+	vInst = gl_InstanceID;
+	vGrid = aGrid;
 	vLocal = vec3((position.x + 0.5) * aSize.x, position.y * aSize.y, (position.z + 0.5) * aSize.z);
 	vN = normal;
-	vSeed = aSeed;
 	vSize = aSize;
 	vec4 world = modelMatrix * instanceMatrix * vec4(position, 1.0);
 	vec4 mv = viewMatrix * world;
@@ -99,22 +154,80 @@ void main() {
 const buildingFrag = /* glsl */ `
 uniform float uTime;
 uniform float uOff;
-uniform float uLevel;
+uniform float uWinBright;
+uniform float uWinShare;
+uniform float uAlive;
+uniform float uAliveFade;
+uniform sampler2D uWinTex;
+// «Рана»: одно окно (дом, сторона, колонка, этаж) светится тёплым красным
+uniform ivec4 uWound;
+uniform float uWoundAmt;
+uniform float uWoundPulse;
 uniform vec3 uFog;
 uniform float uFogDensity;
 varying vec3 vLocal;
 varying vec3 vN;
-varying float vSeed;
-varying vec3 vSize;
+flat varying ivec4 vGrid;
+flat varying int vInst;
+flat varying vec3 vSize;
 varying float vDist;
 
-float hash(vec3 p) {
-	p = fract(p * 0.3183099 + 0.1);
-	p *= 17.0;
-	return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+// Целочисленный хеш: одинаковый результат на любой видеокарте
+float ihash(int a, int b) {
+	uint h = uint(a) * 747796405u + uint(b) * 2891336453u + 12345u;
+	h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+	h = (h >> 22u) ^ h;
+	return float(h & 0xffffu) / 65535.0;
+}
+
+// Цвет фасада в точке q (в единицах «ячейка окна»): стена, швы, окно и его состояние
+vec3 facade(vec2 q, int cols, int floors, vec3 concrete, int seed, int inst, int face, vec2 aa) {
+	vec2 cell = floor(q);
+	ivec2 ci = ivec2(cell);
+	vec2 f = fract(q);
+	// Швы между панелями и подтёки
+	float seam = smoothstep(0.0, 0.025, f.x) * smoothstep(0.0, 0.025, 1.0 - f.x)
+		* smoothstep(0.0, 0.035, f.y) * smoothstep(0.0, 0.035, 1.0 - f.y);
+	vec3 col = concrete * (0.72 + 0.28 * seam) * (0.85 + 0.15 * ihash(ci.x, seed));
+	// Сравнения — целочисленные: этажи и колонки приходят как int
+	bool inside = q.y >= 0.0 && q.x >= 0.0 && ci.y < floors && ci.x < cols;
+	if (!inside) return col;
+
+	float wx = smoothstep(0.22 - aa.x, 0.22 + aa.x, f.x) * (1.0 - smoothstep(0.78 - aa.x, 0.78 + aa.x, f.x));
+	float wy = smoothstep(0.3 - aa.y, 0.3 + aa.y, f.y) * (1.0 - smoothstep(0.8 - aa.y, 0.8 + aa.y, f.y));
+
+	// Состояние окна — из текстуры, сгенерированной один раз в JS (seed).
+	// Целые индексы → точный тексель, без вычислений с плавающей точкой.
+	ivec2 tc = ivec2(
+		(inst % ${WIN_PER_ROW}) * ${WIN_BLOCK_W} + face * ${WIN_MAX_COLS} + ci.x,
+		(inst / ${WIN_PER_ROW}) * ${WIN_MAX_FLOORS} + ci.y);
+	vec4 wd = texelFetch(uWinTex, tc, 0);
+	float awake = step(uOff, wd.b); // окна гаснут по очереди при подъёме
+	float lit = step(wd.r, uWinShare) * awake;
+	// «Живые» окна: раз в 6–20 с плавно включаются и выключаются
+	if (wd.a < uAlive) {
+		float period = 6.0 + 14.0 * fract(wd.a * 37.0 + wd.g * 5.0);
+		float c = fract(uTime / period + fract(wd.a * 91.0));
+		float fade = uAliveFade / period;
+		lit = smoothstep(0.0, fade, c) * (1.0 - smoothstep(0.5, 0.5 + fade, c)) * awake;
+	}
+	vec3 light = mix(vec3(1.0, 0.55, 0.22), vec3(1.0, 0.76, 0.45), wd.g) * (0.5 + 0.22 * wd.g);
+	if (wd.g > 0.86) light = vec3(0.35, 0.5, 0.9) * 0.5; // свет телевизора, ровный
+	float curtain = 0.8 + 0.2 * sin(f.x * 18.0 + wd.b * 30.0);
+	vec3 glass = vec3(0.012, 0.016, 0.026) + vec3(0.025, 0.035, 0.055) * (1.0 - f.y);
+	vec3 winCol = mix(glass, light * curtain * uWinBright, lit);
+	if (uWoundAmt > 0.0 && ivec4(inst, face, ci.x, ci.y) == uWound) {
+		// Пульс едва заметный
+		// Не слишком ярко: тонмаппинг уводит яркий красный в розовый
+		vec3 wound = vec3(1.0, 0.1, 0.04) * (1.15 + 0.35 * uWoundPulse) * curtain;
+		winCol = mix(winCol, wound, uWoundAmt);
+	}
+	return mix(col, winCol, wx * wy);
 }
 
 void main() {
+	int seed = vGrid.w;
+	int inst = vInst;
 	vec3 n = normalize(vN);
 	float moon = 0.3 + 0.7 * max(dot(n, normalize(vec3(-0.5, 0.55, -0.6))), 0.0);
 	vec3 concrete = vec3(0.05, 0.055, 0.068) * moon;
@@ -129,43 +242,36 @@ void main() {
 		bool alongZ = abs(n.x) > 0.5;
 		float u = alongZ ? vLocal.z : vLocal.x;
 		float faceLen = alongZ ? vSize.z : vSize.x;
-		float faceId = alongZ ? (n.x > 0.0 ? 1.0 : 2.0) : (n.z > 0.0 ? 3.0 : 4.0);
+		int face = alongZ ? (n.x > 0.0 ? 0 : 1) : (n.z > 0.0 ? 2 : 3);
 		float v = vLocal.y - ${PLINTH.toFixed(2)};
 		vec2 cs = vec2(3.0, ${FLOOR.toFixed(2)});
-		float cols = floor(faceLen / cs.x);
-		float pad = (faceLen - cols * cs.x) * 0.5;
+		// Этажи и число окон — целые из атрибута, не вычисляются из float
+		// (раньше floor() давал то N, то N−1, и окна верхнего этажа мелькали)
+		int floors = vGrid.x;
+		int cols = alongZ ? vGrid.y : vGrid.z;
+		float pad = (faceLen - float(cols) * cs.x) * 0.5;
 		vec2 q = vec2(u - pad, v) / cs;
-		vec2 cell = floor(q);
-		vec2 f = fract(q);
 
-		// Швы между панелями
-		float seam = smoothstep(0.0, 0.025, f.x) * smoothstep(0.0, 0.025, 1.0 - f.x)
-			* smoothstep(0.0, 0.035, f.y) * smoothstep(0.0, 0.035, 1.0 - f.y);
-		col = concrete * (0.72 + 0.28 * seam);
-		// Подтёки
-		col *= 0.85 + 0.15 * hash(vec3(cell.x, 0.0, vSeed));
+		// Суперсэмплинг фасада: 4 точки внутри пикселя (повёрнутая сетка).
+		// Мелкое окно при сдвиге камеры смещается плавно, а не «прыгает»
+		// между пикселями — это и было мерцание дальних окон.
+		vec2 dx = dFdx(q);
+		vec2 dy = dFdy(q);
+		vec2 fw = abs(dx) + abs(dy);
+		vec2 aa = max(fw * 0.5, vec2(1e-4));
+		col = (
+			facade(q + dx * -0.125 + dy * -0.375, cols, floors, concrete, seed, inst, face, aa) +
+			facade(q + dx * 0.375 + dy * -0.125, cols, floors, concrete, seed, inst, face, aa) +
+			facade(q + dx * 0.125 + dy * 0.375, cols, floors, concrete, seed, inst, face, aa) +
+			facade(q + dx * -0.375 + dy * 0.125, cols, floors, concrete, seed, inst, face, aa)
+		) * 0.25;
 
-		float floors = floor((vSize.y - ${PLINTH.toFixed(2)}) / cs.y);
-		bool inside = v > 0.0 && cell.y < floors && cell.x >= 0.0 && cell.x < cols;
-		float win = step(0.22, f.x) * step(f.x, 0.78) * step(0.3, f.y) * step(f.y, 0.8);
-
-		if (inside && win > 0.5) {
-			vec3 id = vec3(cell, vSeed * 9.17 + faceId * 13.1);
-			float h1 = hash(id);
-			float h2 = hash(id + 7.31);
-			float h3 = hash(id + 19.7);
-			float lit = step(h1, 0.34) * step(uOff, h2);
-			vec3 light = mix(vec3(1.0, 0.5, 0.18), vec3(1.0, 0.76, 0.42), h3);
-			float inten = 1.3 + h3 * 1.1;
-			if (h3 > 0.86) {
-				// Голубой свет телевизора
-				light = vec3(0.35, 0.55, 1.0);
-				inten = 1.3 * (0.6 + 0.4 * sin(uTime * 9.0 + h1 * 60.0) * sin(uTime * 3.7 + h2 * 20.0));
-			}
-			float curtain = 0.7 + 0.3 * sin(f.x * 18.0 + h2 * 30.0);
-			vec3 glass = vec3(0.012, 0.016, 0.026) + vec3(0.025, 0.035, 0.055) * (1.0 - f.y);
-			col = mix(glass, light * inten * curtain * (1.0 + uLevel * 0.7), lit);
-		}
+		// Совсем крошечные окна (меньше ~1.5 пикселя) — средним цветом фасада
+		bool insideFacade = q.y >= 0.0 && q.x >= 0.0 && q.y < float(floors) && q.x < float(cols);
+		vec3 glassAvg = vec3(0.02, 0.026, 0.04);
+		vec3 avgWin = mix(glassAvg, vec3(1.0, 0.65, 0.32) * 0.6 * uWinBright, uWinShare * (1.0 - uOff));
+		vec3 avg = mix(concrete * 0.86, avgWin, insideFacade ? 0.28 : 0.0);
+		col = mix(col, avg, smoothstep(0.6, 1.2, max(fw.x, fw.y)));
 	}
 
 	float fog = 1.0 - exp(-vDist * uFogDensity);
@@ -173,20 +279,102 @@ void main() {
 	gl_FragColor = vec4(col, 1.0);
 }`;
 
+/** Точки кадра (NDC), через которые ищем окно для «раны»: сбоку, на уровне глаз и выше */
+const WOUND_PROBES: [number, number][] = [
+	[0.45, 0.22],
+	[-0.45, 0.22],
+	[0.55, 0.4],
+	[-0.55, 0.4],
+	[0.32, 0.08],
+	[-0.32, 0.08],
+	[0.65, 0.1],
+	[-0.65, 0.1],
+];
+
+/**
+ * Луч из камеры через точку кадра → дом и ячейка окна, в которую он попал.
+ * Та же арифметика, что в шейдере, но на целых: сторона, колонка, этаж.
+ */
+function pickWoundWindow(
+	mesh: THREE.InstancedMesh,
+	camera: THREE.Camera,
+	city: Building[],
+): [number, number, number, number] | null {
+	const ray = new THREE.Raycaster();
+	const ndc = new THREE.Vector2();
+	for (const [x, y] of WOUND_PROBES) {
+		ray.setFromCamera(ndc.set(x, y), camera);
+		const hit = ray.intersectObject(mesh, false)[0];
+		if (!hit || hit.instanceId === undefined || !hit.face || hit.distance > 90)
+			continue;
+		const n = hit.face.normal;
+		if (Math.abs(n.y) > 0.5) continue; // крыша — не окно
+		const b = city[hit.instanceId];
+		const alongZ = Math.abs(n.x) > 0.5;
+		const face = alongZ ? (n.x > 0 ? 0 : 1) : n.z > 0 ? 2 : 3;
+		const faceLen = alongZ ? b.d : b.w;
+		const cols = Math.floor(faceLen / 3);
+		const pad = (faceLen - cols * 3) / 2;
+		const u = alongZ
+			? hit.point.z - b.z + b.d / 2
+			: hit.point.x - b.x + b.w / 2;
+		const col = Math.floor((u - pad) / 3);
+		const floor = Math.floor((hit.point.y - PLINTH) / FLOOR);
+		if (col < 0 || col >= cols || floor < 0 || floor >= b.floors) continue;
+		return [hit.instanceId, face, col, floor];
+	}
+	return null;
+}
+
 function Buildings({ city }: { city: Building[] }) {
 	const mesh = useRef<THREE.InstancedMesh>(null);
+	const w = useControls("окна", {
+		brightness: { value: 1, min: 0, max: 2.5, step: 0.01, label: "яркость" },
+		share: { value: 0.34, min: 0, max: 1, step: 0.01, label: "доля горящих" },
+		fadeOut: { value: 0.9, min: 0, max: 1, step: 0.01, label: "гаснут к небу" },
+		alive: { value: 0.06, min: 0, max: 0.5, step: 0.01, label: "доля «живых»" },
+		aliveFade: {
+			value: 1.5,
+			min: 0.2,
+			max: 4,
+			step: 0.1,
+			label: "плавность, с",
+		},
+	});
+	const cue = useControls("по тексту", {
+		wound: { value: 1, min: 0, max: 2, step: 0.01, label: "«рана»: окно" },
+		woundPulse: {
+			value: 1,
+			min: 0,
+			max: 3,
+			step: 0.05,
+			label: "«рана»: пульс",
+		},
+	});
+	const winTex = useMemo(() => makeWindowTexture(city.length), [city]);
+	// Выбранное «раненое» окно: [дом, сторона, колонка, этаж]; null — ещё не выбрано
+	const wound = useRef<[number, number, number, number] | null>(null);
+	const pulse = useRef(0);
+	useEffect(() => () => winTex.dispose(), [winTex]);
 
 	const geometry = useMemo(() => {
 		const g = new THREE.BoxGeometry(1, 1, 1);
 		g.translate(0, 0.5, 0);
 		const size = new Float32Array(city.length * 3);
-		const seed = new Float32Array(city.length);
+		const grid = new Int32Array(city.length * 4);
 		city.forEach((b, i) => {
 			size.set([b.w, b.h, b.d], i * 3);
-			seed[i] = b.seed;
+			// Целые считаются один раз здесь: этажи, окон вдоль z (длина d),
+			// окон вдоль x (ширина w), seed
+			grid.set(
+				[b.floors, Math.floor(b.d / 3), Math.floor(b.w / 3), b.seed],
+				i * 4,
+			);
 		});
 		g.setAttribute("aSize", new THREE.InstancedBufferAttribute(size, 3));
-		g.setAttribute("aSeed", new THREE.InstancedBufferAttribute(seed, 1));
+		const gridAttr = new THREE.InstancedBufferAttribute(grid, 4);
+		gridAttr.gpuType = THREE.IntType; // в шейдер — как ivec4, без перевода во float
+		g.setAttribute("aGrid", gridAttr);
 		return g;
 	}, [city]);
 
@@ -206,18 +394,50 @@ function Buildings({ city }: { city: Building[] }) {
 		() => ({
 			uTime: { value: 0 },
 			uOff: { value: 0 },
-			uLevel: { value: 0 },
+			uWinBright: { value: 1 },
+			uWinShare: { value: 0.34 },
+			uAlive: { value: 0.06 },
+			uAliveFade: { value: 1.5 },
+			uWinTex: { value: winTex },
+			uWound: { value: new Int32Array([-1, -1, -1, -1]) },
+			uWoundAmt: { value: 0 },
+			uWoundPulse: { value: 0 },
 			uFog: { value: FOG_COLOR },
 			uFogDensity: { value: FOG_DENSITY },
 		}),
-		[],
+		[winTex],
 	);
 
-	useFrame(({ clock }) => {
+	useFrame(({ clock, camera }, dt) => {
 		uniforms.uTime.value = clock.elapsedTime;
-		uniforms.uLevel.value = audio.level;
+
+		// «рана»: на слове загорается одно окно из тех, что сейчас в кадре
+		const ft = filmTime();
+		const start = cueTime(shared.cues.wound);
+		if (ft < start) wound.current = null; // отмотали назад — до слова окна нет
+		// Горит до конца подъёма и гаснет последним, когда остальные уже потухли
+		const amt =
+			smoothstep(start, start + 1.5, ft) *
+			(1 - smoothstep(0.63, 0.7, shared.progress));
+		if (amt > 0 && !wound.current && mesh.current) {
+			wound.current = pickWoundWindow(mesh.current, camera, city);
+			if (wound.current) uniforms.uWound.value.set(wound.current);
+		}
+		// Пульс в такт: сглаженный бас; без звука — медленное «дыхание»
+		const beat = audio.playing
+			? audio.bass
+			: 0.5 + 0.5 * Math.sin(clock.elapsedTime * 2.2);
+		pulse.current += (beat - pulse.current) * Math.min(1, dt * 6);
+		uniforms.uWoundAmt.value = wound.current ? amt * cue.wound : 0;
+		uniforms.uWoundPulse.value = pulse.current * cue.woundPulse;
+
+		uniforms.uAlive.value = w.alive;
+		uniforms.uAliveFade.value = w.aliveFade;
 		// Дома замолкают: окна гаснут по мере того, как мы поднимаемся
-		uniforms.uOff.value = 0.9 * smoothstep(0.28, 0.66, shared.progress);
+		// «Мир потушит свет»: окна гаснут на этих словах и дальше, пока поднимаемся
+		uniforms.uOff.value = w.fadeOut * smoothstep(0.51, 0.63, shared.progress);
+		uniforms.uWinBright.value = w.brightness;
+		uniforms.uWinShare.value = w.share;
 	});
 
 	return (
@@ -236,124 +456,6 @@ function Buildings({ city }: { city: Building[] }) {
 				]}
 			/>
 		</instancedMesh>
-	);
-}
-
-/* ───────────────────────── Улица и фонари ───────────────────────── */
-
-const LAMP_X = 6.3;
-const LAMP_Z0 = 60;
-const LAMP_STEP = 18;
-const LAMP_COUNT = 18;
-
-const groundVert = /* glsl */ `
-varying vec3 vWorld;
-varying float vDist;
-void main() {
-	vec4 world = modelMatrix * vec4(position, 1.0);
-	vWorld = world.xyz;
-	vec4 mv = viewMatrix * world;
-	vDist = -mv.z;
-	gl_Position = projectionMatrix * mv;
-}`;
-
-const groundFrag = /* glsl */ `
-uniform vec3 uFog;
-uniform float uFogDensity;
-uniform float uLamp;
-varying vec3 vWorld;
-varying float vDist;
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-void main() {
-	vec2 p = vWorld.xz;
-	vec3 col = vec3(0.016, 0.018, 0.024);
-	float road = step(abs(p.x), 7.0);
-	col = mix(col * 1.5, col, road);
-	col *= 0.8 + 0.2 * hash(floor(p * 4.0));
-	// Разметка
-	float dash = step(abs(p.x), 0.1) * step(0.5, fract(p.y / 6.0));
-	col += vec3(0.05) * dash;
-	// Пятна света от фонарей
-	float off = p.x > 0.0 ? ${(LAMP_STEP / 2).toFixed(1)} : 0.0;
-	float lz = p.y - ${LAMP_Z0.toFixed(1)} - off;
-	float k = clamp(floor(-lz / ${LAMP_STEP.toFixed(1)} + 0.5), 0.0, ${(LAMP_COUNT - 1).toFixed(1)});
-	float dz = lz + k * ${LAMP_STEP.toFixed(1)};
-	float dx = abs(p.x) - ${LAMP_X.toFixed(1)};
-	float pool = exp(-(dx * dx + dz * dz) / 14.0);
-	col += vec3(1.0, 0.45, 0.12) * pool * 0.22 * uLamp;
-	float fog = 1.0 - exp(-vDist * uFogDensity);
-	col = mix(col, uFog, clamp(fog, 0.0, 1.0));
-	gl_FragColor = vec4(col, 1.0);
-}`;
-
-function Street() {
-	const poles = useRef<THREE.InstancedMesh>(null);
-	const heads = useRef<THREE.InstancedMesh>(null);
-	const headMat = useRef<THREE.MeshBasicMaterial>(null);
-	const n = LAMP_COUNT * 2;
-
-	useLayoutEffect(() => {
-		const m = new THREE.Matrix4();
-		let i = 0;
-		for (const side of [-1, 1]) {
-			for (let k = 0; k < LAMP_COUNT; k++) {
-				const z = LAMP_Z0 - k * LAMP_STEP + (side > 0 ? LAMP_STEP / 2 : 0);
-				m.makeTranslation(side * 7.4, 3.6, z);
-				poles.current?.setMatrixAt(i, m);
-				m.makeTranslation(side * LAMP_X, 7.1, z);
-				heads.current?.setMatrixAt(i, m);
-				i++;
-			}
-		}
-		for (const ref of [poles, heads]) {
-			if (ref.current) {
-				ref.current.instanceMatrix.needsUpdate = true;
-				ref.current.computeBoundingSphere();
-			}
-		}
-	}, []);
-
-	const uniforms = useMemo(
-		() => ({
-			uFog: { value: FOG_COLOR },
-			uFogDensity: { value: FOG_DENSITY },
-			uLamp: { value: 1 },
-		}),
-		[],
-	);
-
-	useFrame(({ clock }) => {
-		// Фонари чуть мерцают
-		const flicker =
-			0.92 +
-			0.08 * Math.sin(clock.elapsedTime * 31) * Math.sin(clock.elapsedTime * 7);
-		uniforms.uLamp.value = flicker;
-		headMat.current?.color.setRGB(5 * flicker, 2.2 * flicker, 0.7 * flicker);
-	});
-
-	return (
-		<group>
-			<mesh rotation-x={-Math.PI / 2} position={[0, 0, -100]}>
-				<planeGeometry args={[1400, 1400]} />
-				<shaderMaterial
-					args={[
-						{
-							vertexShader: groundVert,
-							fragmentShader: groundFrag,
-							uniforms: uniforms,
-						},
-					]}
-				/>
-			</mesh>
-			<instancedMesh ref={poles} args={[undefined, undefined, n]}>
-				<boxGeometry args={[0.18, 7.2, 0.18]} />
-				<meshBasicMaterial color="#0b0c10" />
-			</instancedMesh>
-			<instancedMesh ref={heads} args={[undefined, undefined, n]}>
-				<boxGeometry args={[2.4, 0.18, 0.5]} />
-				<meshBasicMaterial ref={headMat} toneMapped={false} />
-			</instancedMesh>
-		</group>
 	);
 }
 
@@ -430,7 +532,7 @@ function Tower() {
 	);
 	useFrame(({ clock }) => {
 		// Огни видно сквозь туман, но в небе им делать нечего
-		const fade = 1 - smoothstep(0.42, 0.54, shared.progress);
+		const fade = 1 - smoothstep(0.56, 0.62, shared.progress);
 		const on = (Math.sin(clock.elapsedTime * 2.4) > 0.2 ? 1 : 0.08) * fade;
 		lights.color.setRGB(6 * on, 0.25 * on, 0.15 * on);
 	});
@@ -453,16 +555,19 @@ function Tower() {
 
 const snowVert = /* glsl */ `
 uniform float uTime;
+uniform float uFall;
 uniform float uPixelRatio;
 attribute float aSeed;
 varying float vSeed;
 void main() {
 	vec3 p = position;
-	p.y = mod(p.y - uTime * (0.8 + aSeed * 1.4), 45.0);
+	// uFall — накопленное «время падения»: скорость меняется без рывков
+	p.y = mod(p.y - uFall * (0.8 + aSeed * 1.4), 45.0);
 	p.x += sin(uTime * 0.6 + aSeed * 40.0) * 0.8;
 	p.z += cos(uTime * 0.4 + aSeed * 23.0) * 0.6;
 	vec4 mv = modelViewMatrix * vec4(p, 1.0);
-	gl_PointSize = (2.0 + aSeed * 4.0) * uPixelRatio * (12.0 / max(-mv.z, 1.0));
+	// Снежинка у самого объектива не раздувается в «шар»
+	gl_PointSize = min((2.0 + aSeed * 4.0) * (12.0 / max(-mv.z, 1.0)), 7.0) * uPixelRatio;
 	gl_Position = projectionMatrix * mv;
 	vSeed = aSeed;
 }`;
@@ -476,7 +581,19 @@ void main() {
 	gl_FragColor = vec4(vec3(0.85, 0.9, 1.0), a);
 }`;
 
-function Snow({ count = 5000 }) {
+const SNOW_MAX = 14000;
+
+function Snow({ count = SNOW_MAX }) {
+	const snow = useControls("снег", {
+		density: { value: 0.4, min: 0, max: 1, step: 0.01, label: "плотность" },
+		speed: {
+			value: 0.6,
+			min: 0,
+			max: 3,
+			step: 0.01,
+			label: "скорость падения",
+		},
+	});
 	const geometry = useMemo(() => {
 		const r = rng(31);
 		const pos = new Float32Array(count * 3);
@@ -494,16 +611,20 @@ function Snow({ count = 5000 }) {
 	const uniforms = useMemo(
 		() => ({
 			uTime: { value: 0 },
+			uFall: { value: 0 },
 			uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
 			uOpacity: { value: 1 },
 		}),
 		[],
 	);
 
-	useFrame(({ clock }) => {
+	useFrame(({ clock, gl }, dt) => {
 		uniforms.uTime.value = clock.elapsedTime;
+		uniforms.uFall.value += dt * snow.speed;
+		uniforms.uPixelRatio.value = gl.getPixelRatio();
+		geometry.setDrawRange(0, Math.floor(count * snow.density));
 		uniforms.uOpacity.value =
-			0.9 * (1 - smoothstep(0.5, 0.66, shared.progress));
+			0.9 * (1 - smoothstep(0.57, 0.64, shared.progress));
 	});
 
 	return (
